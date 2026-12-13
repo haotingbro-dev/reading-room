@@ -5826,13 +5826,14 @@
       updateCoachStatusUI();
     }
 
-    async function probeGeminiEndpoint(apiKey, payloadObj, modelCandidates, onProgress) {
+    async function probeGeminiEndpoint(apiKey, payloadObj, modelCandidates, onProgress, timeoutMs) {
+      const reqTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 9000;
       let lastErr = "Network error";
       for (const model of modelCandidates) {
         if (typeof onProgress === "function") onProgress(model);
         const url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey);
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const tid = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+        const tid = ctrl ? setTimeout(() => ctrl.abort(), reqTimeout) : null;
         let resp;
         try {
           resp = await fetch(url, {
@@ -5843,7 +5844,7 @@
           });
         } catch (fetchErr) {
           if (tid) clearTimeout(tid);
-          lastErr = (fetchErr && fetchErr.name === "AbortError") ? (model + " timed out (9s)") : String(fetchErr || "Network error");
+          lastErr = (fetchErr && fetchErr.name === "AbortError") ? (model + " timed out (" + Math.round(reqTimeout / 1000) + "s)") : String(fetchErr || "Network error");
           continue;
         }
         if (tid) clearTimeout(tid);
@@ -6238,6 +6239,15 @@
 
     let activeRecognition = null;
     let activeMicDay = null;
+    let activeRecStartTimer = null;
+    let activeRecStopTimer = null;
+    let activeRecStarted = false;
+    let activeMediaRecorder = null;
+    let activeMediaStream = null;
+    let activeMediaTimer = null;
+    let activeMediaSecs = 0;
+    let activeMediaCancelled = false;
+    let activeMediaOpening = false;
     let dictateBaseText = "";
     let dictateFinalText = "";
     let dictateInterimText = "";
@@ -6250,7 +6260,267 @@
       onMissionNoteInput(dayIdx);
     }
 
-    function toggleMissionDictation(dayIdx) {
+    function resetMicButtonUI(dayIdx) {
+      if (dayIdx === null || dayIdx === undefined) return;
+      const btn = document.getElementById("mic-btn-" + dayIdx);
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove("is-listening");
+        btn.textContent = "🎤 Dictate";
+      }
+    }
+
+    function releaseMediaStream() {
+      if (activeMediaTimer) {
+        clearInterval(activeMediaTimer);
+        activeMediaTimer = null;
+      }
+      if (activeMediaStream) {
+        try { activeMediaStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        activeMediaStream = null;
+      }
+    }
+
+    function stopAllDictation() {
+      if (activeRecStartTimer) { clearTimeout(activeRecStartTimer); activeRecStartTimer = null; }
+      if (activeRecStopTimer) { clearTimeout(activeRecStopTimer); activeRecStopTimer = null; }
+      if (activeRecognition) {
+        const prevDay = activeMicDay;
+        try { activeRecognition.abort(); } catch (e) {}
+        activeRecognition = null;
+        activeRecStarted = false;
+        activeMicDay = null;
+        resetMicButtonUI(prevDay);
+      }
+      if (activeMediaOpening || activeMediaRecorder) {
+        const prevDay = activeMicDay;
+        activeMediaCancelled = true;
+        activeMediaOpening = false;
+        try {
+          if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") activeMediaRecorder.stop();
+        } catch (e) {}
+        activeMediaRecorder = null;
+        releaseMediaStream();
+        activeMicDay = null;
+        resetMicButtonUI(prevDay);
+      }
+    }
+
+    function getSupportedAudioMimeType() {
+      if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "";
+      const types = [
+        "audio/mp4; codecs=mp4a.40.2",
+        "audio/mp4",
+        "audio/webm; codecs=opus",
+        "audio/webm",
+        "audio/ogg; codecs=opus"
+      ];
+      for (const t of types) {
+        try {
+          if (MediaRecorder.isTypeSupported(t)) return t;
+        } catch (e) {}
+      }
+      return "";
+    }
+
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const res = String(reader.result || "");
+          const idx = res.indexOf(",");
+          resolve(idx >= 0 ? res.slice(idx + 1) : res);
+        };
+        reader.onerror = () => reject(new Error("Could not read recorded audio"));
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    async function transcribeAudioWithGemini(dayIdx, audioBlob, rawMime, apiKey) {
+      const base64Data = await blobToBase64(audioBlob);
+      if (!base64Data || base64Data.length < 200) {
+        return { ok: false, error: "Recording was too short or silent." };
+      }
+      const cleanMime = String(rawMime || audioBlob.type || "audio/mp4").split(";")[0].trim() || "audio/mp4";
+      const meta = MISSION_META[dayIdx] || {};
+      const hints = (meta.powerWords || []).join(", ");
+      const prompt = [
+        "Transcribe this short English voice recording from a Grade 4-5 student accurately.",
+        "Add natural English capitalization and punctuation (periods, commas, question marks).",
+        "Keep the student's own words and grammar faithfully—do NOT rewrite or add ideas.",
+        "Topic context for accurate spelling: " + (meta.title || "") + (hints ? (" (key words: " + hints + ")") : "") + ".",
+        "If the recording contains only silence or background noise with no speech, return exactly: [NO_SPEECH]",
+        "Otherwise return ONLY the clean transcript text with no quotes or extra commentary."
+      ].join("\n");
+
+      const payload = {
+        contents: [{
+          parts: [
+            { inlineData: { mimeType: cleanMime, data: base64Data } },
+            { text: prompt }
+          ]
+        }],
+        generationConfig: {
+          temperature: 0.1,
+          maxOutputTokens: 512
+        }
+      };
+
+      const res = await probeGeminiEndpoint(apiKey, payload, getCandidateModels(), null, 18000);
+      if (!res.ok) return { ok: false, error: res.error || "Transcription failed" };
+      const cleaned = (res.text || "").trim().replace(/^["']|["']$/g, "");
+      if (!cleaned || cleaned.includes("[NO_SPEECH]")) {
+        return { ok: false, error: "No clear speech detected — try speaking a little closer to the iPad mic." };
+      }
+      return { ok: true, text: cleaned };
+    }
+
+    async function startGeminiVoiceDictation(dayIdx, apiKey) {
+      const hint = document.getElementById("dictate-hint-" + dayIdx);
+      const btn = document.getElementById("mic-btn-" + dayIdx);
+      const tb = document.getElementById("note-box-" + dayIdx);
+
+      stopNarration();
+      activeMediaCancelled = false;
+      activeMediaOpening = true;
+      activeMicDay = dayIdx;
+      dictateBaseText = tb ? tb.value.trim() : "";
+
+      if (btn) {
+        btn.classList.add("is-listening");
+        btn.textContent = "⏳ Opening Mic...";
+      }
+      if (hint) {
+        hint.textContent = "⏳ Opening microphone for Studio Voice...";
+        hint.classList.remove("hidden");
+      }
+
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        activeMediaOpening = false;
+        activeMicDay = null;
+        resetMicButtonUI(dayIdx);
+        if (tb) tb.focus();
+        if (hint) {
+          const ename = err && err.name ? err.name : "";
+          if (ename === "NotAllowedError" || ename === "PermissionDeniedError") {
+            hint.textContent = "⚠️ Mic permission blocked — allow Microphone in iPad Settings → Safari, or tap the text box and use the iPad keyboard 🎤 key!";
+          } else {
+            hint.textContent = "💡 Could not open mic (" + (ename || "unavailable") + ") — tap the text box and use the iPad keyboard 🎤 key!";
+          }
+          hint.classList.remove("hidden");
+        }
+        return;
+      }
+
+      activeMediaOpening = false;
+      if (activeMediaCancelled) {
+        try { stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        return;
+      }
+
+      activeMediaStream = stream;
+      const detectedMime = getSupportedAudioMimeType();
+      let recorder;
+      try {
+        recorder = detectedMime ? new MediaRecorder(stream, { mimeType: detectedMime }) : new MediaRecorder(stream);
+      } catch (e) {
+        recorder = new MediaRecorder(stream);
+      }
+
+      const chunks = [];
+      const finalMime = detectedMime || recorder.mimeType || "audio/mp4";
+      activeMediaRecorder = recorder;
+      activeMediaSecs = 0;
+
+      recorder.ondataavailable = (evt) => {
+        if (evt.data && evt.data.size > 0) chunks.push(evt.data);
+      };
+
+      const audioTrack = stream.getAudioTracks && stream.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.onended = () => {
+          if (activeMediaRecorder === recorder && recorder.state !== "inactive") {
+            try { recorder.stop(); } catch (e) {}
+          }
+        };
+      }
+
+      recorder.onstop = async () => {
+        releaseMediaStream();
+        if (activeMediaRecorder === recorder) activeMediaRecorder = null;
+        if (activeMediaCancelled) {
+          activeMicDay = null;
+          resetMicButtonUI(dayIdx);
+          return;
+        }
+        const blob = new Blob(chunks, { type: finalMime });
+        if (btn) {
+          btn.disabled = true;
+          btn.classList.remove("is-listening");
+          btn.textContent = "✨ Transcribing...";
+        }
+        if (hint) {
+          hint.textContent = "✨ Turning your voice into crisp English text...";
+          hint.classList.remove("hidden");
+        }
+        try {
+          const tr = await transcribeAudioWithGemini(dayIdx, blob, finalMime, apiKey);
+          if (tr.ok && tr.text) {
+            dictateFinalText = tr.text;
+            dictateInterimText = "";
+            applyDictationText(dayIdx);
+            if (hint) {
+              hint.textContent = "✅ Voice added! Tap 🎤 Dictate again to add more, or tap 🧭 Check My Mission.";
+            }
+          } else {
+            if (tb) tb.focus();
+            if (hint) {
+              hint.textContent = "💡 " + (tr.error || "Could not transcribe voice.") + " (You can also tap the iPad keyboard 🎤 key!)";
+            }
+          }
+        } catch (err) {
+          if (tb) tb.focus();
+          if (hint) {
+            hint.textContent = "⚠️ Voice upload failed — check network or tap the iPad keyboard 🎤 key (works offline!).";
+          }
+        } finally {
+          activeMicDay = null;
+          resetMicButtonUI(dayIdx);
+        }
+      };
+
+      try {
+        // 1000ms timeslice prevents the iOS Safari empty/corrupted MP4 blob bug
+        recorder.start(1000);
+      } catch (e) {
+        recorder.start();
+      }
+
+      const updateTimerLabel = () => {
+        const s = activeMediaSecs;
+        const mm = Math.floor(s / 60);
+        const ss = String(s % 60).padStart(2, "0");
+        if (btn) btn.textContent = "⏹ Done (" + mm + ":" + ss + ")";
+      };
+      updateTimerLabel();
+      if (hint) {
+        hint.textContent = "🔴 Recording! Speak freely (pauses are totally fine) — tap ⏹ Done when finished.";
+        hint.classList.remove("hidden");
+      }
+
+      activeMediaTimer = setInterval(() => {
+        activeMediaSecs += 1;
+        updateTimerLabel();
+        if (activeMediaSecs >= 60 && activeMediaRecorder === recorder && recorder.state !== "inactive") {
+          try { recorder.stop(); } catch (e) {}
+        }
+      }, 1000);
+    }
+
+    function startWebSpeechDictation(dayIdx) {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       const hint = document.getElementById("dictate-hint-" + dayIdx);
       const btn = document.getElementById("mic-btn-" + dayIdx);
@@ -6265,22 +6535,11 @@
         return;
       }
 
-      if (activeRecognition && activeMicDay === dayIdx) {
-        try { activeRecognition.stop(); } catch (e) {}
-        return;
-      }
-      if (activeRecognition) {
-        try { activeRecognition.abort(); } catch (e) {}
-        activeRecognition = null;
-        activeMicDay = null;
-      }
-
-      // Release iPadOS AVAudioSession from any active SpeechSynthesis before opening mic
       stopNarration();
-
       dictateBaseText = tb ? tb.value.trim() : "";
       dictateFinalText = "";
       dictateInterimText = "";
+      activeRecStarted = false;
 
       try {
         const rec = new SR();
@@ -6296,17 +6555,35 @@
           btn.textContent = "⏳ Starting...";
         }
         if (hint) {
-          hint.textContent = "⏳ Opening microphone — wait until it says Speak Now...";
+          hint.textContent = "⏳ Opening browser mic — wait for '🔴 Speak now'...";
           hint.classList.remove("hidden");
         }
 
         let gotAnyResult = false;
         let lastErrCode = "";
 
+        // Watchdog: iPadOS standalone PWA webkitSpeechRecognition often stalls before onstart
+        activeRecStartTimer = setTimeout(() => {
+          if (activeRecognition === rec && !activeRecStarted) {
+            lastErrCode = "timeout";
+            try { rec.abort(); } catch (e) {}
+            activeRecognition = null;
+            activeMicDay = null;
+            resetMicButtonUI(dayIdx);
+            if (tb) tb.focus();
+            if (hint) {
+              hint.textContent = "⚠️ Browser mic stalled on iPad — tap the iPad keyboard 🎤 key (instant & offline!), or add a Gemini Key in ⚙️ Settings for Studio Voice!";
+              hint.classList.remove("hidden");
+            }
+          }
+        }, 4000);
+
         rec.onstart = () => {
+          activeRecStarted = true;
+          if (activeRecStartTimer) { clearTimeout(activeRecStartTimer); activeRecStartTimer = null; }
           if (btn) btn.textContent = "⏹ Stop Mic";
           if (hint) {
-            hint.textContent = "🔴 Speak now in English! Words appear live. (Tip: iPad keyboard 🎤 is even faster and adds punctuation.)";
+            hint.textContent = "🔴 Speak now in English! (Tip: for longer answers without pausing cutoffs, add a Gemini Key in ⚙️ Settings or use iPad keyboard 🎤.)";
           }
         };
 
@@ -6327,6 +6604,7 @@
         };
 
         rec.onerror = (evt) => {
+          if (activeRecStartTimer) { clearTimeout(activeRecStartTimer); activeRecStartTimer = null; }
           lastErrCode = (evt && evt.error) ? String(evt.error) : "unknown";
           if (!hint) return;
           if (lastErrCode === "not-allowed" || lastErrCode === "service-not-allowed") {
@@ -6334,45 +6612,92 @@
           } else if (lastErrCode === "no-speech") {
             hint.textContent = "💡 No speech heard — wait for '🔴 Speak now' before talking, or use the iPad keyboard 🎤 key!";
           } else if (lastErrCode === "network") {
-            hint.textContent = "⚠️ Web speech service unavailable on this network — tap the text box and use the iPad keyboard 🎤 key (works on-device!).";
+            hint.textContent = "⚠️ Apple/Web speech server unreachable — tap the text box and use the iPad keyboard 🎤 key (works offline!), or set Gemini Key in ⚙️ Settings.";
           } else if (lastErrCode !== "aborted") {
-            hint.textContent = "💡 Dictation stopped (" + lastErrCode + ") — for fastest results on iPad, tap the text box and use the iPad keyboard 🎤 key!";
+            hint.textContent = "💡 Dictation stopped (" + lastErrCode + ") — tap the text box and use the iPad keyboard 🎤 key for instant results!";
           }
           hint.classList.remove("hidden");
         };
 
         rec.onend = () => {
+          if (activeRecStartTimer) { clearTimeout(activeRecStartTimer); activeRecStartTimer = null; }
+          if (activeRecStopTimer) { clearTimeout(activeRecStopTimer); activeRecStopTimer = null; }
           if (dictateInterimText) {
             dictateFinalText = [dictateFinalText, dictateInterimText].filter(Boolean).join(" ");
             dictateInterimText = "";
             applyDictationText(dayIdx);
           }
-          if (btn) {
-            btn.classList.remove("is-listening");
-            btn.textContent = "🎤 Dictate";
-          }
+          resetMicButtonUI(dayIdx);
           if (!lastErrCode && gotAnyResult && hint) {
             hint.textContent = "✅ Dictation added! Tap 🎤 Dictate again to add another sentence, or edit punctuation above.";
           }
           if (activeRecognition === rec) {
             activeRecognition = null;
+            activeRecStarted = false;
             activeMicDay = null;
           }
         };
 
         rec.start();
       } catch (e) {
+        if (activeRecStartTimer) { clearTimeout(activeRecStartTimer); activeRecStartTimer = null; }
         activeRecognition = null;
+        activeRecStarted = false;
         activeMicDay = null;
-        if (btn) {
-          btn.classList.remove("is-listening");
-          btn.textContent = "🎤 Dictate";
-        }
+        resetMicButtonUI(dayIdx);
         if (tb) tb.focus();
         if (hint) {
           hint.textContent = "💡 Tap the 🎤 microphone key on your iPad keyboard for fast, accurate English dictation!";
           hint.classList.remove("hidden");
         }
+      }
+    }
+
+    function toggleMissionDictation(dayIdx) {
+      // If Gemini Studio Voice is opening or recording on this day, cancel or finish & transcribe
+      if ((activeMediaOpening || activeMediaRecorder) && activeMicDay === dayIdx) {
+        if (activeMediaOpening) {
+          stopAllDictation();
+          return;
+        }
+        if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
+          try { activeMediaRecorder.stop(); } catch (e) {}
+        }
+        return;
+      }
+
+      // If Web Speech API is currently active on this day, stop cleanly (or abort immediately if still starting!)
+      if (activeRecognition && activeMicDay === dayIdx) {
+        const rec = activeRecognition;
+        if (!activeRecStarted) {
+          stopAllDictation();
+          return;
+        }
+        try { rec.stop(); } catch (e) { stopAllDictation(); return; }
+        const btn = document.getElementById("mic-btn-" + dayIdx);
+        if (btn) btn.textContent = "⏳ Finishing...";
+        activeRecStopTimer = setTimeout(() => {
+          if (activeRecognition === rec) stopAllDictation();
+        }, 2500);
+        return;
+      }
+
+      // Clean up any recording running on another day
+      if (activeMediaRecorder || activeRecognition) {
+        stopAllDictation();
+      }
+
+      // Smart routing: prefer Gemini Studio Voice (MediaRecorder -> Gemini Audio) when API Key + MediaRecorder are available
+      const apiKey = getSavedApiKey();
+      const hasMediaRecorder = !!(
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.getUserMedia === "function" &&
+        typeof MediaRecorder !== "undefined"
+      );
+      if (apiKey && hasMediaRecorder) {
+        startGeminiVoiceDictation(dayIdx, apiKey);
+      } else {
+        startWebSpeechDictation(dayIdx);
       }
     }
 
@@ -9130,6 +9455,7 @@
       document.querySelectorAll('input[name="day-nav"], input[name="track-nav"], input[name="sec-nav"]').forEach(inp => {
         inp.addEventListener("change", () => {
           stopNarration();
+          stopAllDictation();
           syncMcVillageLoop();
         });
       });
